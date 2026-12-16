@@ -44,11 +44,64 @@ async function readJson<T>(response: Response): Promise<T> {
   return payload as T
 }
 
-function validateAnalysis(payload: AnalysisResult): AnalysisResult {
-  if (typeof payload.riskScore !== 'number' || !Number.isFinite(payload.riskScore) || typeof payload.category !== 'string' || typeof payload.explanation !== 'string' || typeof payload.recommendedAction !== 'string' || !Array.isArray(payload.redFlags)) {
-    throw new Error('The analysis service returned an incomplete result. No assessment was displayed.')
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function requiredString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`The analysis service response is missing or has an invalid "${field}" field.`)
   }
-  return payload
+  return value
+}
+
+function normalizeAnalysis(payload: unknown, requestedUpiId?: string): AnalysisResult {
+  const response = asRecord(payload)
+  if (!response) {
+    throw new Error('The analysis service returned an invalid response object.')
+  }
+
+  const riskScore = response.risk_score
+  if (typeof riskScore !== 'number' || !Number.isFinite(riskScore) || riskScore < 0 || riskScore > 100) {
+    throw new Error('The analysis service response must include a numeric "risk_score" between 0 and 100.')
+  }
+
+  const flags = response.detected_flags
+  if (!Array.isArray(flags)) {
+    throw new Error('The analysis service response is missing or has an invalid "detected_flags" array.')
+  }
+  const redFlags = flags.map((value, index) => {
+    const flag = asRecord(value)
+    if (!flag) {
+      throw new Error(`The analysis service response contains an invalid detected_flags item at index ${index}.`)
+    }
+    return {
+      title: requiredString(flag.flag, `detected_flags[${index}].flag`),
+      description: requiredString(flag.description, `detected_flags[${index}].description`),
+    }
+  })
+
+  const explanation = asRecord(response.explanation)
+  if (!explanation) {
+    throw new Error('The analysis service response is missing or has an invalid "explanation" object.')
+  }
+  const recommendedAction = asRecord(response.recommended_action)
+  if (!recommendedAction) {
+    throw new Error('The analysis service response is missing or has an invalid "recommended_action" object.')
+  }
+
+  return {
+    riskScore,
+    riskLevel: requiredString(response.risk_level, 'risk_level'),
+    category: requiredString(response.scam_type, 'scam_type'),
+    redFlags,
+    explanation: requiredString(explanation.en, 'explanation.en'),
+    explanationHi: requiredString(explanation.hi, 'explanation.hi'),
+    recommendedAction: requiredString(recommendedAction.en, 'recommended_action.en'),
+    recommendedActionHi: requiredString(recommendedAction.hi, 'recommended_action.hi'),
+    ...(requestedUpiId ? { upiId: requestedUpiId } : {}),
+  }
 }
 
 export async function analyzeInput(input: AnalyzeInput): Promise<AnalysisResult> {
@@ -62,14 +115,14 @@ export async function analyzeInput(input: AnalyzeInput): Promise<AnalysisResult>
     body = new FormData()
     body.append('file', input.file)
   } else if (input.mode === 'upi') {
-    body = JSON.stringify({ upiId: input.upiId.trim(), amount: input.amount || undefined, note: input.note.trim() || undefined })
+    body = JSON.stringify({ upi_id: input.upiId.trim(), amount: input.amount || undefined, note: input.note.trim() || undefined })
     headers['Content-Type'] = 'application/json'
   } else {
     body = JSON.stringify({ text: input.message.trim() })
     headers['Content-Type'] = 'application/json'
   }
   const response = await fetch(`${base}${endpoint}`, { method: 'POST', headers, body, signal: AbortSignal.timeout(30000) })
-  return validateAnalysis(await readJson<AnalysisResult>(response))
+  return normalizeAnalysis(await readJson<unknown>(response), input.mode === 'upi' ? input.upiId.trim() : undefined)
 }
 
 export async function getThreatIntelligence(): Promise<ThreatIntelligence | null> {
